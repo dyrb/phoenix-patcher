@@ -6,7 +6,6 @@ rejected rather than guessed. No executable is run by this module.
 
 from __future__ import annotations
 
-import hashlib
 import mmap
 import re
 import struct
@@ -17,7 +16,7 @@ from downloader import CHUNK_SIZE, CheckCancelled, Progress
 
 EXPERIMENT = b"2026-11-phoenix-app-access"
 PATCH = bytes.fromhex("B0 01 C3")  # mov al, 1; ret
-KNOWN_PROLOGUE = bytes.fromhex("41 57 41")  # Observed in Windows x64 2.0.3.
+EXPECTED_PROLOGUE = bytes.fromhex("41 57 41")  # Reject unrecognized function entry bytes.
 EXECUTABLE_SECTION = 0x20000000
 RIP_REFERENCE = re.compile(
     rb"(?=([\x48\x4c][\x8b\x8d][\x05\x0d\x15\x1d\x25\x2d\x35\x3d].{4}))",
@@ -32,13 +31,6 @@ class Section:
     raw: int
     length: int
     executable: bool
-
-
-@dataclass(frozen=True)
-class PatchResult:
-    offset: int
-    original_sha256: str
-    patched_sha256: str
 
 
 def require(condition: bool, message: str) -> None:
@@ -171,14 +163,14 @@ def locate_patch(data: mmap.mmap, progress: Progress, check_cancelled: CheckCanc
         progress((stop - text.raw) / text.length)
     require(len(candidates) == 1, f"Expected one patch location; found {len(candidates)}.")
     offset = next(iter(candidates))
-    require(data[offset:offset + len(PATCH)] == KNOWN_PROLOGUE, "Unknown function prologue; this build is not supported.")
+    require(data[offset:offset + len(PATCH)] == EXPECTED_PROLOGUE, "Unknown function prologue; this build is not supported.")
     return offset
 
 
 def patch_executable(
     original: Path, output: Path, progress: Progress,
     check_cancelled: CheckCancelled,
-) -> PatchResult:
+) -> None:
     with original.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
         offset = locate_patch(data, lambda value: progress(value * 0.60), check_cancelled)
         # Exclusive creation keeps both the source and any existing output safe.
@@ -190,16 +182,14 @@ def patch_executable(
                 progress(0.60 + 0.20 * stop / len(data))
             destination.seek(offset)
             destination.write(PATCH)
-        return verify_pair(data, output, offset, lambda value: progress(0.80 + 0.20 * value), check_cancelled)
+        verify_pair(data, output, offset, lambda value: progress(0.80 + 0.20 * value), check_cancelled)
 
 
 def verify_pair(
     data: mmap.mmap, output: Path, offset: int, progress: Progress,
     check_cancelled: CheckCancelled,
-) -> PatchResult:
+) -> None:
     """Verify that the output differs only by the already-supported patch."""
-    original_hash = hashlib.sha256()
-    patched_hash = hashlib.sha256()
     with output.open("rb") as result_file, mmap.mmap(result_file.fileno(), 0, access=mmap.ACCESS_READ) as result:
         require(len(result) == len(data), "Patched file size changed.")
         for start in range(0, len(data), CHUNK_SIZE):
@@ -213,16 +203,13 @@ def verify_pair(
             if left < right:
                 expected[left - start:right - start] = PATCH[left - offset:right - offset]
             require(after == expected, "Unexpected binary modification.")
-            original_hash.update(before)
-            patched_hash.update(after)
             progress(stop / len(data))
-    return PatchResult(offset, original_hash.hexdigest(), patched_hash.hexdigest())
 
 
 def verify_existing_patch(
     original: Path, output: Path, progress: Progress, check_cancelled: CheckCancelled,
-) -> PatchResult:
+) -> None:
     """Read and validate an existing installation without rewriting any files."""
     with original.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
         offset = locate_patch(data, lambda value: progress(value * 0.60), check_cancelled)
-        return verify_pair(data, output, offset, lambda value: progress(0.60 + 0.40 * value), check_cancelled)
+        verify_pair(data, output, offset, lambda value: progress(0.60 + 0.40 * value), check_cancelled)

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,8 @@ from pathlib import Path
 from threading import Event
 
 from downloader import (
+    CHUNK_SIZE,
+    MAX_UNPACKED_SIZE,
     decompress_package,
     download_package,
     extract_package,
@@ -35,11 +39,12 @@ class InstallResult:
     directory: Path
     executable: Path
     version: str
-    patched: bool
     reused: bool = False
 
 
 def check_platform() -> None:
+    if sys.version_info < (3, 10):
+        raise ValueError("Python 3.10 or later is required.")
     if sys.platform != "win32":
         raise ValueError("This release supports Windows only.")
     if sys.getwindowsversion().major < 10:
@@ -68,7 +73,7 @@ def verify_signature(executable: Path) -> None:
     # A fixed command and an environment variable avoid interpolating file paths
     # into PowerShell source. The command performs no network or system changes
     # itself; Windows may consult certificate revocation services.
-    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     command = (
         "$ErrorActionPreference = 'Stop'; "
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
@@ -106,10 +111,57 @@ def find_executable(directory: Path) -> Path:
     return found[0]
 
 
-def install(
-    root: Path, apply_patch: bool, require_signature: bool,
-    status: Status, cancel: Event,
-) -> InstallResult:
+RECEIPT_NAME = ".phoenix-install.json"
+RECEIPT_LIMIT = 8 * 1024**2
+
+
+def check_plain(path: Path) -> None:
+    """Reject links and Windows reparse points in the installation tree."""
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise ValueError(f"Unexpected link or reparse point: {path.name}")
+
+
+def file_inventory(directory: Path, check_cancelled: Callable[[], None], progress: Callable[[float], None]) -> dict[str, str]:
+    """Hash regular files, excluding the installation receipt itself."""
+    files: list[Path] = []
+    total = 0
+    check_plain(directory)
+    def walk_error(error: OSError) -> None:
+        raise error
+
+    for current, dirs, names in os.walk(directory, followlinks=False, onerror=walk_error):
+        check_cancelled()
+        parent = Path(current)
+        for name in dirs + names:
+            path = parent / name
+            check_plain(path)
+            if path.is_dir():
+                continue
+            if not path.is_file():
+                raise ValueError(f"Unexpected file type: {path.name}")
+            if path == directory / RECEIPT_NAME:
+                continue
+            total += path.stat().st_size
+            files.append(path)
+            if len(files) > 20_001 or total > 2 * MAX_UNPACKED_SIZE:
+                raise ValueError("Installation exceeds the verification limits.")
+    result: dict[str, str] = {}
+    done = 0
+    for path in sorted(files):
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            while chunk := source.read(CHUNK_SIZE):
+                check_cancelled()
+                digest.update(chunk)
+                done += len(chunk)
+                progress(done / max(total, 1))
+        result[path.relative_to(directory).as_posix()] = digest.hexdigest()
+    progress(1.0)
+    return result
+
+
+def install(root: Path, status: Status, cancel: Event) -> InstallResult:
     def check_cancelled() -> None:
         if cancel.is_set():
             raise Cancelled("Installation cancelled.")
@@ -127,100 +179,103 @@ def install(
 
         return report
 
-    status("Checking Windows compatibility...", 0.0)
+    status("Checking system...", 0.0)
     check_platform()
     check_cancelled()
     root = root.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    status("Fetching the official manifest...", 0.02)
-    distribution = fetch_manifest()
+    status("Checking latest version...", 0.02)
+    distribution = fetch_manifest(check_cancelled)
     check_cancelled()
-    suffix = "-patched" if apply_patch else "-original"
-    destination = root / (distribution.version + suffix)
+    destination = root / (distribution.version + "-patched")
+    identity = {"version": distribution.version, "package_sha256": distribution.sha256}
     if destination.exists() or destination.is_symlink():
-        if destination.is_symlink() or not destination.is_dir():
-            raise ValueError(f"Unsafe installation directory: {destination}")
-        status("Verifying existing installation...", 0.05)
-        receipt = destination / ".phoenix-install.json"
-        if receipt.exists():
-            if receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 4096:
-                raise ValueError("Invalid installation receipt.")
-            if json.loads(receipt.read_text(encoding="utf-8")) != {"version": distribution.version, "package_sha256": distribution.sha256}:
-                raise ValueError("This version has a different package identity. Move the existing folder before reinstalling.")
+        check_plain(destination)
+        if not destination.is_dir():
+            raise ValueError("Installation path is not a directory.")
+        receipt = destination / RECEIPT_NAME
+        if not receipt.is_file():
+            raise ValueError("Installation receipt missing. Move the existing folder aside and reinstall.")
+        check_plain(receipt)
+        if receipt.stat().st_size > RECEIPT_LIMIT:
+            raise ValueError("Invalid installation receipt.")
+        record = json.loads(receipt.read_text(encoding="utf-8"))
+        if not isinstance(record, dict) or any(record.get(key) != value for key, value in identity.items()):
+            raise ValueError("Package identity changed. Move the existing folder aside and reinstall.")
+        if not isinstance(record.get("files"), dict):
+            raise ValueError("Installation receipt lacks file hashes. Move the existing folder aside and reinstall.")
+        if file_inventory(destination, check_cancelled, stage("Checking installed files...", 0.05, 0.55)) != record["files"]:
+            raise ValueError("Installed files changed. Move the existing folder aside and reinstall.")
         executable = find_executable(destination)
-        original = executable.with_suffix(executable.suffix + ".original") if apply_patch else executable
-        if not original.is_file() or original.is_symlink() or executable.is_symlink():
-            raise ValueError("Missing or unsafe existing executable. Move the existing folder before reinstalling.")
-        if require_signature:
-            if apply_patch:
-                # Give Authenticode a normal executable extension, even on
-                # systems where the signature provider depends on the suffix.
-                with tempfile.TemporaryDirectory(prefix=".phoenix-verify-", dir=root) as temporary:
-                    signed_file = Path(temporary) / executable.name
-                    try:
-                        os.link(original, signed_file)
-                    except OSError:
-                        shutil.copyfile(original, signed_file)
-                    verify_signature(signed_file)
-            else:
-                verify_signature(original)
+        original = executable.with_suffix(executable.suffix + ".original")
+        if not original.is_file():
+            raise ValueError("Original executable missing.")
+        status("Checking signature...", 0.56)
+        with tempfile.TemporaryDirectory(prefix=".phoenix-verify-", dir=root) as temporary:
+            signed_file = Path(temporary) / executable.name
+            try:
+                os.link(original, signed_file)
+            except OSError:
+                shutil.copyfile(original, signed_file)
+            verify_signature(signed_file)
         check_cancelled()
-        if apply_patch:
-            verify_existing_patch(original, executable, stage("Verifying existing installation...", 0.10, 0.98), check_cancelled)
+        verify_existing_patch(original, executable, stage("Verifying executable...", 0.60, 0.99), check_cancelled)
         check_cancelled()
-        status("Installation complete.", 1.0)
-        return InstallResult(destination, executable, distribution.version, apply_patch, reused=True)
-    # This estimate covers the compressed file, archive, extracted files and
-    # backup for the observed build. Extraction also checks actual limits.
-    if shutil.disk_usage(root).free < max(3 * 1024**3, distribution.size * 5):
-        raise OSError("At least 3 GB of available disk space is required for installation.")
+        status("Ready to launch", 1.0)
+        return InstallResult(destination, executable, distribution.version, reused=True)
 
-    # Staging on the target volume permits a final directory rename. Failed or
-    # cancelled installations never replace an existing client.
+    def require_space(size: int) -> None:
+        if shutil.disk_usage(root).free < size + CHUNK_SIZE:
+            raise OSError("Insufficient disk space for the next installation stage.")
+
+    require_space(distribution.size)
+
+    # Work in a private directory on the destination volume until verification succeeds.
     with tempfile.TemporaryDirectory(prefix=".phoenix-", dir=root) as temporary:
         work = Path(temporary)
         package = work / "full.distro"
         archive = work / "full.tar"
         app = work / "app"
-        download_package(distribution, package, stage(f"Downloading Phoenix {distribution.version}...", 0.04, 0.47), check_cancelled)
-        verify_package(distribution, package, stage("Verifying SHA-256 and package size...", 0.47, 0.53), check_cancelled)
-        decompress_package(package, archive, stage("Decompressing package...", 0.53, 0.63), check_cancelled)
+        download_package(distribution, package, stage(f"Downloading {distribution.version}...", 0.04, 0.42), check_cancelled)
+        verify_package(distribution, package, stage("Verifying package...", 0.42, 0.48), check_cancelled)
+        decompress_package(package, archive, stage("Decompressing...", 0.48, 0.58), check_cancelled)
         package.unlink()
-        extract_package(archive, app, stage("Extracting application files...", 0.63, 0.74), check_cancelled)
+        require_space(archive.stat().st_size)
+        extract_package(archive, app, stage("Extracting...", 0.58, 0.69), check_cancelled)
         archive.unlink()
         executable = find_executable(app)
         check_cancelled()
-        status("Verifying the original executable signature..." if require_signature else "Signature check disabled by user.", 0.75)
-        if require_signature:
-            verify_signature(executable)
+        status("Checking signature...", 0.70)
+        verify_signature(executable)
         check_cancelled()
-        if apply_patch:
-            patched = work / "patched.exe"
-            def patch_progress(value: float) -> None:
-                if value < 0.60:
-                    message = "Locating the compatible patch..."
-                elif value < 0.80:
-                    message = "Writing the patched executable..."
-                else:
-                    message = "Verifying the patched executable byte by byte..."
-                status(message, 0.78 + value * 0.20)
+        require_space(executable.stat().st_size)
+        patched = work / "patched.exe"
+        last_message = ""
+        last_value = 0.73
 
-            patch_executable(executable, patched, patch_progress, check_cancelled)
-            # Keep Discord's original executable name and a non-executable
-            # backup. Both moves affect only our private staging directory.
-            backup = executable.with_suffix(executable.suffix + ".original")
-            if backup.exists():
-                raise ValueError("Unexpected backup file in the distribution.")
-            executable.rename(backup)
-            patched.rename(executable)
+        def patch_progress(value: float) -> None:
+            nonlocal last_message, last_value
+            message = "Locating patch..." if value < 0.60 else "Patching executable..." if value < 0.80 else "Verifying executable..."
+            report_value = 0.73 + value * 0.18
+            if message != last_message or report_value - last_value >= 0.003 or value == 1:
+                status(message, report_value)
+                last_message = message
+                last_value = report_value
+
+        patch_executable(executable, patched, patch_progress, check_cancelled)
+        backup = executable.with_suffix(executable.suffix + ".original")
+        if backup.exists():
+            raise ValueError("Unexpected backup file in the distribution.")
+        executable.rename(backup)
+        patched.rename(executable)
         check_cancelled()
-        # Record the package identity only after a fully verified installation.
-        receipt = app / ".phoenix-install.json"
-        with receipt.open("x", encoding="utf-8") as output:
-            json.dump({"version": distribution.version, "package_sha256": distribution.sha256}, output)
-        status("Finalizing installation...", 0.99)
+        inventory = file_inventory(app, check_cancelled, stage("Recording file hashes...", 0.91, 0.99))
+        with (app / RECEIPT_NAME).open("x", encoding="utf-8") as output:
+            json.dump({**identity, "files": inventory}, output, separators=(",", ":"))
+        check_cancelled()
+        status("Finalizing...", 0.99)
         if destination.exists() or destination.is_symlink():
-            raise FileExistsError(f"Installation directory already exists: {destination}")
+            raise FileExistsError("Installation directory already exists.")
         app.rename(destination)
-    status("Installation complete.", 1.0)
-    return InstallResult(destination, destination / executable.name, distribution.version, apply_patch)
+    status("Ready to launch", 1.0)
+    return InstallResult(destination, destination / executable.name, distribution.version)

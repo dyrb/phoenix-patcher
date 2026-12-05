@@ -175,12 +175,6 @@ class InstallerWindow:
             self.start()
 
     def start(self) -> None:
-        if sys.platform != "win32":
-            messagebox.showerror("Unsupported platform", "Windows 10 or 11 x64 is required.", parent=self.root)
-            return
-        if sys.version_info < (3, 10):
-            messagebox.showerror("Unsupported Python", "Python 3.10 or later is required.", parent=self.root)
-            return
         raw = self.folder.get().strip()
         if not raw or not Path(raw).is_absolute():
             messagebox.showerror("Invalid folder", "Choose an absolute installation folder.", parent=self.root)
@@ -212,7 +206,7 @@ class InstallerWindow:
             self.events.put(("error", message))
             return
         try:
-            result = install(folder, True, True, self.push_progress, self.cancel)
+            result = install(folder, self.push_progress, self.cancel)
         except Cancelled:
             self.events.put(("cancelled", "Cancelled"))
         except Exception as error:
@@ -221,24 +215,7 @@ class InstallerWindow:
             self.events.put(("done", result))
 
     def push_progress(self, text: str, value: float) -> None:
-        self.events.put(("progress", (self.compact_status(text), value)))
-
-    @staticmethod
-    def compact_status(text: str) -> str:
-        labels = {
-            "Checking Windows compatibility...": "Checking system...",
-            "Fetching the official manifest...": "Checking latest version...",
-            "Verifying SHA-256 and package size...": "Verifying package...",
-            "Decompressing package...": "Decompressing...",
-            "Extracting application files...": "Extracting...",
-            "Verifying the original executable signature...": "Checking signature...",
-            "Locating the compatible patch...": "Locating patch...",
-            "Writing the patched executable...": "Patching executable...",
-            "Verifying the patched executable byte by byte...": "Verifying executable...",
-            "Verifying existing installation...": "Checking existing files...",
-            "Finalizing installation...": "Finalizing...",
-        }
-        return labels.get(text, text)
+        self.events.put(("progress", (text, value)))
 
     def poll_events(self) -> None:
         for _ in range(256):

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import shutil
 import tarfile
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -45,8 +47,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError(f"Unexpected HTTP redirect ({code}).")
 
 
+class TransientNetworkError(OSError):
+    """A network failure that may succeed on a later attempt."""
+
+
 def open_url(url: str):
-    # Match the upstream Node fetch user agent; some CDN requests reject urllib.
+    # The CDN accepts this user agent; the default urllib agent may receive 403.
     request = urllib.request.Request(
         url, headers={"User-Agent": "node", "Accept": "*/*"}
     )
@@ -54,14 +60,37 @@ def open_url(url: str):
         return urllib.request.build_opener(NoRedirect()).open(request, timeout=30)
     except urllib.error.HTTPError as error:
         with error:
+            if error.code in (408, 429, 500, 502, 503, 504):
+                raise TransientNetworkError(f"HTTP {error.code} while requesting {url}") from error
             raise ValueError(f"HTTP {error.code} while requesting {url}") from error
-    except urllib.error.URLError as error:
-        raise ValueError(f"Network error: {error.reason}") from error
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        raise TransientNetworkError(f"Network error: {error}") from error
 
 
-def fetch_manifest() -> Distribution:
-    with open_url(MANIFEST_URL) as response:
-        payload = response.read(MAX_MANIFEST_SIZE + 1)
+def read_response(response, size: int) -> bytes:
+    try:
+        return response.read(size)
+    except (OSError, http.client.HTTPException) as error:
+        raise TransientNetworkError(f"Download interrupted: {error}") from error
+
+
+def retry_wait(attempt: int, check_cancelled: CheckCancelled) -> None:
+    for _ in range(10 * (attempt + 1)):
+        check_cancelled()
+        time.sleep(0.1)
+
+
+def fetch_manifest(check_cancelled: CheckCancelled) -> Distribution:
+    for attempt in range(3):
+        check_cancelled()
+        try:
+            with open_url(MANIFEST_URL) as response:
+                payload = read_response(response, MAX_MANIFEST_SIZE + 1)
+            break
+        except TransientNetworkError:
+            if attempt == 2:
+                raise
+            retry_wait(attempt, check_cancelled)
     if len(payload) > MAX_MANIFEST_SIZE:
         raise ValueError("Manifest exceeds the size limit.")
     try:
@@ -94,17 +123,26 @@ def download_package(
     distribution: Distribution, destination: Path,
     progress: Progress, check_cancelled: CheckCancelled,
 ) -> None:
-    received = 0
-    with open_url(distribution.url) as response, destination.open("xb") as output:
-        while chunk := response.read(CHUNK_SIZE):
-            check_cancelled()
-            received += len(chunk)
-            if received > distribution.size:
-                raise ValueError("Package exceeds the declared size.")
-            output.write(chunk)
-            progress(received / distribution.size)
-    if received != distribution.size:
-        raise ValueError("Incomplete package download.")
+    for attempt in range(3):
+        check_cancelled()
+        received = 0
+        try:
+            with open_url(distribution.url) as response, destination.open("xb") as output:
+                while chunk := read_response(response, CHUNK_SIZE):
+                    check_cancelled()
+                    received += len(chunk)
+                    if received > distribution.size:
+                        raise ValueError("Package exceeds the declared size.")
+                    output.write(chunk)
+                    progress(received / distribution.size)
+            if received != distribution.size:
+                raise TransientNetworkError("Incomplete package download.")
+            return
+        except TransientNetworkError:
+            if attempt == 2:
+                raise
+            destination.unlink(missing_ok=True)
+            retry_wait(attempt, check_cancelled)
 
 
 def verify_package(
