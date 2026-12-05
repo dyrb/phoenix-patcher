@@ -25,7 +25,7 @@
 Phoenix Patcher downloads the latest available Discord Phoenix development build directly from Discord's distribution servers, verifies its integrity and applies a local access-gate patch. No Discord binaries are bundled with the installer.
 
 <p align="center">
-  <img src="gui" alt="Phoenix Patcher interface" width="360">
+  <img src="gui.png" alt="Phoenix Patcher interface" width="360">
 </p>
 
 ## Features
