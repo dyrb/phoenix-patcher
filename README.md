@@ -10,7 +10,11 @@
 [![Windows x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](#run-from-source)
 
-[![DOWNLOAD](https://img.shields.io/badge/DOWNLOAD-Windows%20x64-238636?style=for-the-badge&logo=github&logoColor=white)](https://github.com/dyrb/phoenix-patcher/releases/latest/download/PhoenixPatcher.exe)
+<p>
+  <a href="https://github.com/dyrb/phoenix-patcher/releases/latest/download/PhoenixPatcher.exe">
+    <img src="https://img.shields.io/badge/DOWNLOAD-238636?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="Download Phoenix Patcher" width="260">
+  </a>
+</p>
 
 [Latest release](https://github.com/dyrb/phoenix-patcher/releases/latest) · [SHA-256 checksum](https://github.com/dyrb/phoenix-patcher/releases/latest/download/SHA256SUMS.txt) · [Report an issue](https://github.com/dyrb/phoenix-patcher/issues)
 
