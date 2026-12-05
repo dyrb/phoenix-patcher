@@ -41,4 +41,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/PhoenixPatcher.exe dist/SHA256SUMS.txt --verify-tag --generate-notes --prerelease
+          gh release create "${{ github.ref_name }}" dist/PhoenixPatcher.exe dist/SHA256SUMS.txt --verify-tag --generate-notes --latest
