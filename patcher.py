@@ -9,6 +9,7 @@ from __future__ import annotations
 import mmap
 import re
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,7 @@ EXPERIMENT = b"2026-11-phoenix-app-access"
 PATCH = bytes.fromhex("B0 01 C3")  # mov al, 1; ret
 EXPECTED_PROLOGUE = bytes.fromhex("41 57 41")  # Reject unrecognized function entry bytes.
 EXECUTABLE_SECTION = 0x20000000
+PAD = b"\xCC"
 RIP_REFERENCE = re.compile(
     rb"(?=([\x48\x4c][\x8b\x8d][\x05\x0d\x15\x1d\x25\x2d\x35\x3d].{4}))",
     re.DOTALL,
@@ -36,6 +38,10 @@ class Section:
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+class UnlistedReference(ValueError):
+    """The reference sits in code that no exception directory entry covers."""
 
 
 class PEImage:
@@ -87,7 +93,8 @@ class PEImage:
         require(len(matches) == 1, "Unmapped or ambiguous PE address.")
         return matches[0]
 
-    def function_bounds(self, rva: int) -> tuple[int, int]:
+    def function_extent(self, rva: int) -> tuple[int, int]:
+        """Return the primary extent of the listed function that covers rva."""
         low, high = 0, self.exception_count
         while low < high:
             middle = (low + high) // 2
@@ -97,11 +104,12 @@ class PEImage:
                 high = middle
         require(low > 0, "No function boundary for experiment reference.")
         begin, end, unwind = struct.unpack_from("<III", self.data, self.exception_offset + (low - 1) * 12)
-        require(begin <= rva and rva + 7 <= end, "Reference outside function.")
-        visited: set[int] = set()
+        if not (begin <= rva and rva + 7 <= end):
+            raise UnlistedReference("Reference outside the function body.")
+        seen: set[int] = set()
         while True:
-            require(unwind not in visited and len(visited) < 64, "Invalid unwind chain.")
-            visited.add(unwind)
+            require(unwind not in seen and len(seen) < 64, "Invalid unwind chain.")
+            seen.add(unwind)
             offset = self.map_rva(unwind, 4)
             if self.data[offset] >> 3 != 4:
                 return begin, end
@@ -120,21 +128,74 @@ def experiment_slots(image: PEImage, check_cancelled: CheckCancelled) -> set[int
         position = data.find(EXPERIMENT, position + 1, section.raw + section.length)
     require(bool(addresses), "Phoenix access experiment not found.")
     slots: set[int] = set()
-    for section in image.sections:
-        if section.executable or not section.length:
+    for region in image.sections:
+        if region.executable or not region.length:
             continue
         for address in addresses:
             check_cancelled()
             # Rust string slices contain a pointer followed by their length.
             pattern = struct.pack("<QQ", address, len(EXPERIMENT))
-            position = data.find(pattern, section.raw, section.raw + section.length)
+            position = data.find(pattern, region.raw, region.raw + region.length)
             while position != -1:
-                rva = section.rva + position - section.raw
+                rva = region.rva + position - region.raw
                 if rva % 8 == 0:
                     slots.add(image.base + rva)
-                position = data.find(pattern, position + 1, section.raw + section.length)
+                position = data.find(pattern, position + 1, region.raw + region.length)
     require(bool(slots), "Phoenix experiment table not found.")
     return slots
+
+
+def helper_entry(image: PEImage, text: Section, rva: int) -> int:
+    """Recover the entry of an unlisted leaf helper from the int3 run before it.
+
+    The reference lies somewhere inside the helper, so the last int3 byte in
+    front of it closes the padding that separates the helper from whatever
+    precedes it. The entry is the byte right after that padding.
+    """
+    require(text.rva <= rva < text.rva + text.length, "Outlined reference outside the executable section.")
+    at = image.map_rva(rva, 1)
+    pad = image.data.rfind(PAD, 0, at)
+    require(pad >= 0 and pad + 1 < at, "Outlined helper boundary is undetermined.")
+    entry = pad + 1
+    require(entry >= text.raw, "Outlined helper boundary is undetermined.")
+    return text.rva + entry - text.raw
+
+
+def references_in(
+    image: PEImage, text: Section, check_cancelled: CheckCancelled,
+    progress: Progress | None = None,
+) -> Iterator[tuple[int, int]]:
+    """Yield (rva, target) for every RIP-relative load or lea inside text."""
+    data = image.data
+    end = text.raw + text.length
+    for start in range(text.raw, end, CHUNK_SIZE):
+        check_cancelled()
+        stop = min(start + CHUNK_SIZE, end)
+        # Six bytes of overlap keep references that straddle a chunk boundary.
+        for match in RIP_REFERENCE.finditer(data, start, min(stop + 6, end)):
+            position = match.start()
+            if position >= stop:
+                break
+            rva = text.rva + position - text.raw
+            displacement = struct.unpack_from("<i", data, position + 3)[0]
+            yield rva, image.base + rva + 7 + displacement
+        if progress is not None:
+            progress((stop - text.raw) / text.length)
+
+
+def owner_functions(
+    image: PEImage, text: Section, target: int, check_cancelled: CheckCancelled
+) -> set[int]:
+    """Return entries of listed functions that take the address of target."""
+    owners: set[int] = set()
+    for rva, reference in references_in(image, text, check_cancelled):
+        if reference != target:
+            continue
+        try:
+            owners.add(image.function_extent(rva)[0])
+        except UnlistedReference as error:
+            raise ValueError("Owner of the outlined reference is missing from the exception directory.") from error
+    return owners
 
 
 def locate_patch(data: mmap.mmap, progress: Progress, check_cancelled: CheckCancelled) -> int:
@@ -143,24 +204,21 @@ def locate_patch(data: mmap.mmap, progress: Progress, check_cancelled: CheckCanc
     text = image.section(b".text")
     require(text.executable and text.length >= 7, "Invalid executable section.")
     candidates: set[int] = set()
-    # Scan in chunks with six bytes of overlap so cancellation and progress
-    # remain responsive even on a large executable.
-    end = text.raw + text.length
-    for start in range(text.raw, end, CHUNK_SIZE):
-        check_cancelled()
-        stop = min(start + CHUNK_SIZE, end)
-        for match in RIP_REFERENCE.finditer(data, start, min(stop + 6, end)):
-            position = match.start()
-            if position >= stop:
-                break
-            rva = text.rva + position - text.raw
-            displacement = struct.unpack_from("<i", data, position + 3)[0]
-            if image.base + rva + 7 + displacement not in slots:
-                continue
-            begin, finish = image.function_bounds(rva)
-            require(text.rva <= begin and begin + len(PATCH) <= finish <= text.rva + text.length, "Unsafe function boundary.")
-            candidates.add(text.raw + begin - text.rva)
-        progress((stop - text.raw) / text.length)
+    for rva, reference in references_in(image, text, check_cancelled, progress):
+        if reference not in slots:
+            continue
+        try:
+            begin, finish = image.function_extent(rva)
+        except UnlistedReference:
+            # The optimizer can outline the experiment reference into a leaf
+            # helper that carries no unwind record; the listed function taking
+            # the helper's address is the actual owner in that case.
+            owners = owner_functions(image, text, image.base + helper_entry(image, text, rva), check_cancelled)
+            require(len(owners) == 1, f"Outlined experiment reference needs exactly one owner; got {len(owners)}.")
+            begin = next(iter(owners))
+            finish = image.function_extent(begin)[1]
+        require(text.rva <= begin and begin + len(PATCH) <= finish <= text.rva + text.length, "Unsafe function boundary.")
+        candidates.add(text.raw + begin - text.rva)
     require(len(candidates) == 1, f"Expected one patch location; found {len(candidates)}.")
     offset = next(iter(candidates))
     require(data[offset:offset + len(PATCH)] == EXPECTED_PROLOGUE, "Unknown function prologue; this build is not supported.")
@@ -174,15 +232,21 @@ def patch_executable(
     with original.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
         offset = locate_patch(data, lambda value: progress(value * 0.60), check_cancelled)
         # Exclusive creation keeps both the source and any existing output safe.
-        with output.open("xb") as destination:
-            for start in range(0, len(data), CHUNK_SIZE):
-                check_cancelled()
-                stop = min(start + CHUNK_SIZE, len(data))
-                destination.write(data[start:stop])
-                progress(0.60 + 0.20 * stop / len(data))
-            destination.seek(offset)
-            destination.write(PATCH)
-        verify_pair(data, output, offset, lambda value: progress(0.80 + 0.20 * value), check_cancelled)
+        destination = output.open("xb")
+        try:
+            with destination:
+                for start in range(0, len(data), CHUNK_SIZE):
+                    check_cancelled()
+                    stop = min(start + CHUNK_SIZE, len(data))
+                    destination.write(data[start:stop])
+                    progress(0.60 + 0.20 * stop / len(data))
+                destination.seek(offset)
+                destination.write(PATCH)
+            verify_pair(data, output, offset, lambda value: progress(0.80 + 0.20 * value), check_cancelled)
+        except BaseException:
+            # Drop a half-written copy so the next run is not blocked by "xb".
+            output.unlink(missing_ok=True)
+            raise
 
 
 def verify_pair(
