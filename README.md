@@ -76,7 +76,7 @@ A matching checksum verifies the downloaded file against the published checksum;
 
 ## Compatibility
 
-The installer checks the latest manifest on each installation attempt. Matching installations are reused only after verification. Unsupported or ambiguous executable layouts are rejected. Future Discord builds may require installer changes. Internet access is required even when reusing an existing installation. Older installations without a complete file inventory may need to be moved aside and reinstalled.
+The installer checks the latest manifest on each installation attempt. Matching installations are reused only after verification. Unsupported or ambiguous executable layouts are rejected. Desktop support starts at Phoenix 2.0.101497. Future Discord builds may require installer changes. Internet access is required even when reusing an existing installation. Older installations without a complete file inventory may need to be moved aside and reinstalled.
 
 Discord development builds may be unstable. Windows compatibility has not been comprehensively tested.
 
